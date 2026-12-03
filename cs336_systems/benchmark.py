@@ -3,6 +3,7 @@
 import argparse
 import json
 import statistics
+from contextlib import nullcontext
 from time import perf_counter
 
 import torch
@@ -65,7 +66,7 @@ def make_training_step(model, optimizer, inputs, targets, device, args):
     return step
 
 
-def run(args):
+def run(args, *, instrumentation=None):
     if args.warmup < 0 or min(args.steps, args.batch_size, args.context, args.vocab_size) < 1:
         raise ValueError("steps, shape, and vocabulary must be positive; warmup must be nonnegative")
     device = torch.device(args.device)
@@ -74,9 +75,10 @@ def run(args):
     optimizer = AdamW(model.parameters(), lr=1e-4)
     inputs, targets = torch.randint(args.vocab_size, (2, args.batch_size, args.context), device=device)
     step = make_training_step(model, optimizer, inputs, targets, device, args)
-    for _ in range(args.warmup):
-        step()
-    rows = [step() for _ in range(args.steps)]
+    with instrumentation(model) if instrumentation else nullcontext():
+        for _ in range(args.warmup):
+            step()
+        rows = [step() for _ in range(args.steps)]
     return {
         "device": str(device),
         "model": model.config,
