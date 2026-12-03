@@ -12,7 +12,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from cs336_basics.model import BasicsTransformerLM
 from cs336_basics.optimizer import AdamW
-from torch.nn.functional import cross_entropy
+from cs336_basics.nn_utils import cross_entropy
 from torch.utils.checkpoint import checkpoint
 
 from .benchmark import synchronize
@@ -52,7 +52,7 @@ class LeaderboardTransformer(BasicsTransformerLM):
             return cross_entropy(self.lm_head(hidden).float(), targets)
 
         def chunk_loss(values, labels):
-            return cross_entropy(self.lm_head(values).float(), labels, reduction="sum")
+            return cross_entropy(self.lm_head(values).float(), labels) * labels.numel()
 
         chunks = zip(hidden.split(loss_chunk), targets.split(loss_chunk), strict=True)
         return sum(checkpoint(chunk_loss, values, labels, use_reentrant=False) for values, labels in chunks) / targets.numel()
