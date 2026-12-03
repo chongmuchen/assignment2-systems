@@ -35,6 +35,7 @@ class ShardedOptimizer(Optimizer):
         if self.local is None:
             self._owned_groups.append(local_group)
         else:
+            self._copy_group_options(self.param_groups[:-1], self.local.param_groups)
             self.local.add_param_group(local_group)
             self._copy_group_options(self.local.param_groups, self.param_groups)
 
