@@ -50,6 +50,7 @@ class _RecomputePrefix(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden, layers, *parameters):
         ctx.layers = layers
+        ctx.parameter_positions = {id(parameter): index for index, parameter in enumerate(parameters)}
         ctx.device_type = hidden.device.type
         ctx.autocast_dtype = torch.get_autocast_dtype(ctx.device_type) if torch.is_autocast_enabled(ctx.device_type) else None
         ctx.save_for_backward(hidden, *parameters)
@@ -61,7 +62,6 @@ class _RecomputePrefix(torch.autograd.Function):
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad):
         original, *parameters = ctx.saved_tensors
-        parameter_positions = {id(parameter): index for index, parameter in enumerate(parameters)}
         parameter_grads = [None] * len(parameters)
         autocast = torch.autocast(ctx.device_type, dtype=ctx.autocast_dtype) if ctx.autocast_dtype is not None else nullcontext()
         with autocast:
@@ -79,7 +79,7 @@ class _RecomputePrefix(torch.autograd.Function):
                 for parameter, derivative in zip(local, local_grads, strict=True):
                     if derivative is None:
                         continue
-                    position = parameter_positions[id(parameter)]
+                    position = ctx.parameter_positions[id(parameter)]
                     if parameter_grads[position] is None:
                         parameter_grads[position] = derivative
                     else:
