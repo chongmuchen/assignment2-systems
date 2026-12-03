@@ -108,6 +108,7 @@ def parser():
     cli.add_argument("--causal", action="store_true")
     cli.add_argument("--warmup", type=int, default=5)
     cli.add_argument("--steps", type=int, default=100)
+    cli.add_argument("--compile-backend", help="also measure attention through this torch.compile backend")
     return cli
 
 
@@ -115,7 +116,10 @@ def main():
     cli = parser()
     cli.set_defaults(triton_bench=False)
     args = cli.parse_args()
-    print(json.dumps(sweep(args, {"eager": pytorch_attention}), indent=2))
+    implementations = {"eager": pytorch_attention}
+    if args.compile_backend:
+        implementations[args.compile_backend] = torch.compile(pytorch_attention, backend=args.compile_backend)
+    print(json.dumps(sweep(args, implementations), indent=2))
 
 
 if __name__ == "__main__":

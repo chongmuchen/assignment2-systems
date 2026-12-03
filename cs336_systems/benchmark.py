@@ -92,6 +92,8 @@ def run(args, *, instrumentation=None):
     device = torch.device(args.device)
     torch.manual_seed(args.seed)
     model = make_model(args, device)
+    if args.compile_backend:
+        model = torch.compile(model, backend=args.compile_backend)
     optimizer = AdamW(model.parameters(), lr=1e-4)
     inputs, targets = torch.randint(args.vocab_size, (2, args.batch_size, args.context), device=device)
     step = make_training_step(model, optimizer, inputs, targets, device, args)
@@ -144,6 +146,7 @@ def parser():
     cli.add_argument("--vocab-size", type=int, default=10000)
     cli.add_argument("--warmup", type=int, default=5)
     cli.add_argument("--steps", type=int, default=10)
+    cli.add_argument("--compile-backend", help="torch.compile backend, for example inductor")
     cli.add_argument("--checkpoint-chunk", type=int, default=0)
     cli.add_argument("--recursive-checkpoint", action="store_true")
     cli.add_argument("--memory-snapshot", type=Path, help="CUDA allocation history for memory_viz")
