@@ -25,3 +25,23 @@ class NaiveDDP(nn.Module):
             if parameter.grad is not None:
                 dist.all_reduce(parameter.grad)
                 parameter.grad.div_(self.world_size)
+
+
+class FlatDDP(NaiveDDP):
+    """Pack gradients of the same device and dtype into one collective."""
+
+    @torch.no_grad()
+    def finish_gradient_synchronization(self):
+        if self.world_size == 1:
+            return
+        by_type = {}
+        for parameter in self.module.parameters():
+            if parameter.grad is not None:
+                gradient = parameter.grad
+                by_type.setdefault((gradient.device, gradient.dtype), []).append(gradient)
+        for gradients in by_type.values():
+            packed = torch.cat([gradient.reshape(-1) for gradient in gradients])
+            dist.all_reduce(packed)
+            packed.div_(self.world_size)
+            for gradient, reduced in zip(gradients, packed.split([g.numel() for g in gradients]), strict=True):
+                gradient.copy_(reduced.view(gradient.shape))

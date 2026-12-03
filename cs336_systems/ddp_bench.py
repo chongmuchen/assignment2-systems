@@ -13,12 +13,14 @@ from cs336_basics.optimizer import AdamW
 
 from .benchmark import make_model, parser, synchronize
 from .communication import collect_rows, init_process_group, summarize
-from .ddp import NaiveDDP
+from .ddp import FlatDDP, NaiveDDP
 
 
 def make_ddp_model(model, variant):
     if variant == "naive":
         return NaiveDDP(model)
+    if variant == "flat":
+        return FlatDDP(model)
     raise ValueError(f"Unknown variant: {variant}")
 
 
@@ -57,7 +59,7 @@ def main():
     cli = parser()
     cli.add_argument("--backend", choices=("gloo", "nccl"), default="gloo")
     cli.add_argument("--world-size", type=int, default=2)
-    cli.add_argument("--variant", choices=("naive",), default="naive")
+    cli.add_argument("--variant", choices=("naive", "flat"), default="naive")
     args = cli.parse_args()
     if min(args.steps, args.world_size, args.batch_size, args.context, args.vocab_size) < 1 or args.warmup < 0:
         cli.error("positive steps and shapes, and nonnegative warmup, are required")
