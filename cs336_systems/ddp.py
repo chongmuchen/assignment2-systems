@@ -45,3 +45,30 @@ class FlatDDP(NaiveDDP):
             packed.div_(self.world_size)
             for gradient, reduced in zip(gradients, packed.split([g.numel() for g in gradients]), strict=True):
                 gradient.copy_(reduced.view(gradient.shape))
+
+
+class OverlapDDP(NaiveDDP):
+    """Start each collective as soon as autograd has accumulated its leaf gradient."""
+
+    def __init__(self, module):
+        super().__init__(module)
+        self.pending = []
+        if self.world_size > 1:
+            for parameter in self.module.parameters():
+                if parameter.requires_grad:
+                    parameter.register_post_accumulate_grad_hook(self._launch)
+
+    @torch.no_grad()
+    def _launch(self, parameter):
+        gradient = parameter.grad
+        if not gradient.is_contiguous():
+            gradient = gradient.contiguous()
+            parameter.grad = gradient
+        self.pending.append((dist.all_reduce(gradient, async_op=True), gradient))
+
+    @torch.no_grad()
+    def finish_gradient_synchronization(self):
+        for handle, gradient in self.pending:
+            handle.wait()
+            gradient.div_(self.world_size)
+        self.pending.clear()
