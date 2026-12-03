@@ -12,6 +12,8 @@ from cs336_basics.model import BasicsTransformerLM
 from cs336_basics.nn_utils import cross_entropy
 from cs336_basics.optimizer import AdamW
 
+from .checkpointing import checkpoint_layers
+
 MODEL_SIZES = {
     "debug": (64, 192, 2, 4),
     "small": (768, 3072, 12, 12),
@@ -29,11 +31,27 @@ def synchronize(device):
         torch.mps.synchronize()
 
 
+class CheckpointTransformer(BasicsTransformerLM):
+    def forward(self, token_ids):
+        hidden = self.token_embeddings(token_ids)
+        if torch.is_grad_enabled():
+            hidden = checkpoint_layers(self.layers, hidden, chunk=self.checkpoint_chunk, recursive=self.recursive_checkpoint)
+        else:
+            for layer in self.layers:
+                hidden = layer(hidden)
+        return self.lm_head(self.ln_final(hidden))
+
+
 def make_model(args, device):
     defaults = dict(zip(("d_model", "d_ff", "num_layers", "num_heads"), MODEL_SIZES[args.size], strict=True))
     config = {key: getattr(args, key) if getattr(args, key) is not None else value for key, value in defaults.items()}
     with torch.device(device):
-        return BasicsTransformerLM(vocab_size=args.vocab_size, context_length=args.context, **config)
+        model_type = CheckpointTransformer if args.checkpoint_chunk or args.recursive_checkpoint else BasicsTransformerLM
+        model = model_type(vocab_size=args.vocab_size, context_length=args.context, **config)
+    if isinstance(model, CheckpointTransformer):
+        model.checkpoint_chunk = args.checkpoint_chunk
+        model.recursive_checkpoint = args.recursive_checkpoint
+    return model
 
 
 def make_training_step(model, optimizer, inputs, targets, device, args):
@@ -103,6 +121,8 @@ def run(args, *, instrumentation=None):
         "model": model.config,
         "batch_size": args.batch_size,
         "mode": args.mode,
+        "checkpoint_chunk": args.checkpoint_chunk,
+        "recursive_checkpoint": args.recursive_checkpoint,
         "precision": "bf16 autocast" if args.bf16 else "fp32",
         "warmup": args.warmup,
         "steps": args.steps,
@@ -124,6 +144,8 @@ def parser():
     cli.add_argument("--vocab-size", type=int, default=10000)
     cli.add_argument("--warmup", type=int, default=5)
     cli.add_argument("--steps", type=int, default=10)
+    cli.add_argument("--checkpoint-chunk", type=int, default=0)
+    cli.add_argument("--recursive-checkpoint", action="store_true")
     cli.add_argument("--memory-snapshot", type=Path, help="CUDA allocation history for memory_viz")
     cli.add_argument("--bf16", action="store_true", help="run the forward pass under BF16 autocast")
     cli.add_argument("--seed", type=int, default=42)
