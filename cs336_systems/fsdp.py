@@ -85,9 +85,10 @@ class FSDP(nn.Module):
                 if shard is None:
                     flat = original.detach().float().reshape(-1)
                     width = (flat.numel() + self.world_size - 1) // self.world_size
-                    padded = flat.new_zeros(width * self.world_size)
-                    padded[: flat.numel()].copy_(flat)
-                    local = padded.narrow(0, self.rank * width, width).clone()
+                    start = self.rank * width
+                    actual = flat[start : start + width]
+                    local = flat.new_zeros(width)
+                    local[: actual.numel()].copy_(actual)
                     shard = _Shard(nn.Parameter(local, requires_grad=original.requires_grad), original.shape,
                                    original.numel(), compute_dtype or original.dtype)
                     original_shards[id(original)] = shard
@@ -159,6 +160,9 @@ class FSDP(nn.Module):
             output = flat.narrow(0, self.rank * width, width)
             work = dist.all_reduce(flat, async_op=True)
         self._pending_gradients.append((shard.parameter, output, work, flat))
+        if len(self._pending_gradients) > 2:
+            # Retain at most two full gradient buffers while communication catches up.
+            self._finalize_reduction(self._pending_gradients.pop(0))
 
     def forward(self, *inputs, **kwargs):
         self._current_order = []
@@ -172,15 +176,20 @@ class FSDP(nn.Module):
             self._expected_order = self._current_order
 
     @torch.no_grad()
+    def _finalize_reduction(self, pending):
+        parameter, gradient, work, _allocation = pending
+        if work is not None:
+            work.wait()
+        averaged = gradient / self.world_size
+        if parameter.grad is None:
+            parameter.grad = averaged
+        else:
+            parameter.grad.add_(averaged)
+
+    @torch.no_grad()
     def finish_gradient_synchronization(self):
-        for parameter, gradient, work, _allocation in self._pending_gradients:
-            if work is not None:
-                work.wait()
-            averaged = gradient / self.world_size
-            if parameter.grad is None:
-                parameter.grad = averaged
-            else:
-                parameter.grad.add_(averaged)
+        for pending in self._pending_gradients:
+            self._finalize_reduction(pending)
         self._pending_gradients.clear()
         if self.world_size > 1:
             for parameter in self._replicated:
