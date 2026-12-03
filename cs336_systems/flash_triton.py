@@ -9,7 +9,7 @@ from .flash import FlashAttentionPyTorch
 
 @triton.jit
 def flash_forward(
-    Q, K, V, O, L, n_queries, n_keys, stride_qb, stride_kb, stride_vb,
+    Q, K, V, Output, LogSumExp, n_queries, n_keys, stride_qb, stride_kb, stride_vb,
     stride_qq, stride_qd, stride_kk, stride_kd, stride_vk, stride_vd,
     HEAD: tl.constexpr, D: tl.constexpr, Q_TILE: tl.constexpr, K_TILE: tl.constexpr,
     SCALE: tl.constexpr, CAUSAL: tl.constexpr,
@@ -60,10 +60,10 @@ def flash_forward(
     features = tl.arange(0, D)
     output = accumulator / normalizer[:, None]
     tl.store(
-        O + ((batch * n_queries + positions[:, None]) * HEAD + features[None, :]),
+        Output + ((batch * n_queries + positions[:, None]) * HEAD + features[None, :]),
         output, mask=(positions[:, None] < n_queries) & (features[None, :] < HEAD),
     )
-    tl.store(L + batch * n_queries + positions, maximum + tl.log(normalizer), mask=positions < n_queries)
+    tl.store(LogSumExp + batch * n_queries + positions, maximum + tl.log(normalizer), mask=positions < n_queries)
 
 
 class FlashAttentionTriton(FlashAttentionPyTorch):
