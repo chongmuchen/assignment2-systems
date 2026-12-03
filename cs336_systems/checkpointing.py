@@ -1,5 +1,8 @@
 """Layer-group and recursive activation checkpointing."""
 
+from contextlib import nullcontext
+
+import torch
 from torch.utils.checkpoint import checkpoint
 
 
@@ -41,3 +44,50 @@ def checkpoint_sublayers(layers, hidden):
         hidden = checkpoint(attention, hidden, use_reentrant=False)
         hidden = checkpoint(feed_forward, hidden, use_reentrant=False)
     return hidden
+
+
+class _RecomputePrefix(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, hidden, layers, *parameters):
+        ctx.layers = layers
+        ctx.device_type = hidden.device.type
+        ctx.autocast_dtype = torch.get_autocast_dtype(ctx.device_type) if torch.is_autocast_enabled(ctx.device_type) else None
+        ctx.save_for_backward(hidden, *parameters)
+        for layer in layers:
+            hidden = layer(hidden)
+        return hidden
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        original, *parameters = ctx.saved_tensors
+        parameter_positions = {id(parameter): index for index, parameter in enumerate(parameters)}
+        parameter_grads = [None] * len(parameters)
+        autocast = torch.autocast(ctx.device_type, dtype=ctx.autocast_dtype) if ctx.autocast_dtype is not None else nullcontext()
+        with autocast:
+            for index in range(len(ctx.layers) - 1, -1, -1):
+                with torch.no_grad():
+                    hidden = original.detach()
+                    for previous in range(index):
+                        hidden = ctx.layers[previous](hidden)
+                hidden = hidden.detach().requires_grad_(True)
+                layer = ctx.layers[index]
+                local = tuple(parameter for parameter in layer.parameters() if parameter.requires_grad)
+                with torch.enable_grad():
+                    result = layer(hidden)
+                grad, *local_grads = torch.autograd.grad(result, (hidden, *local), grad, allow_unused=True)
+                for parameter, derivative in zip(local, local_grads, strict=True):
+                    if derivative is None:
+                        continue
+                    position = parameter_positions[id(parameter)]
+                    if parameter_grads[position] is None:
+                        parameter_grads[position] = derivative
+                    else:
+                        parameter_grads[position].add_(derivative)
+        return grad, None, *parameter_grads
+
+
+def checkpoint_prefix(layers, hidden):
+    """Recompute deterministic layer prefixes to retain only one input activation."""
+    parameters = tuple(parameter for parameter in layers.parameters() if parameter.requires_grad)
+    return _RecomputePrefix.apply(hidden, layers, *parameters)
