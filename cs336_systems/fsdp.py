@@ -1,5 +1,6 @@
 """Shard matrix weights, materialize layer weights temporarily, and reduce their gradients."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from types import MethodType
 
@@ -66,6 +67,9 @@ class FSDP(nn.Module):
         self.world_size = dist.get_world_size()
         self.rank = dist.get_rank()
         self.backend = dist.get_backend()
+        first_parameter = next(module.parameters(), None)
+        self._device_type = first_parameter.device.type if first_parameter is not None else "cpu"
+        self._compute_dtype = compute_dtype
         self._shards = {}
         self._replicated = []
         self._pending_gradients = []
@@ -166,8 +170,12 @@ class FSDP(nn.Module):
 
     def forward(self, *inputs, **kwargs):
         self._current_order = []
+        autocast = nullcontext()
+        if self._compute_dtype in (torch.float16, torch.bfloat16):
+            autocast = torch.autocast(self._device_type, dtype=self._compute_dtype, cache_enabled=False)
         try:
-            return self.module(*inputs, **kwargs)
+            with autocast:
+                return self.module(*inputs, **kwargs)
         finally:
             if self._prefetch is not None:
                 layer, delivery = self._prefetch
