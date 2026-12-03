@@ -16,16 +16,19 @@ from .communication import collect_rows, init_process_group, summarize
 from .ddp import FlatDDP, NaiveDDP, OverlapDDP
 
 
+from .fsdp import FSDP
 from .sharded_optimizer import ShardedOptimizer
 
 
-def make_ddp_model(model, variant):
+def make_ddp_model(model, variant, compute_dtype=None):
     if variant == "naive":
         return NaiveDDP(model)
     if variant == "flat":
         return FlatDDP(model)
     if variant == "overlap":
         return OverlapDDP(model)
+    if variant == "fsdp":
+        return FSDP(model, compute_dtype)
     raise ValueError(f"Unknown variant: {variant}")
 
 
@@ -33,7 +36,7 @@ def worker(rank, world, args, rendezvous, output):
     device = init_process_group(rank, world, args.backend, rendezvous)
     try:
         torch.manual_seed(args.seed + rank)
-        model = make_ddp_model(make_model(args, device), args.variant)
+        model = make_ddp_model(make_model(args, device), args.variant, torch.bfloat16 if args.bf16 else None)
         if args.shard_optimizer:
             optimizer = ShardedOptimizer(model.parameters(), AdamW, lr=1e-4)
         else:
@@ -75,9 +78,13 @@ def main():
     cli = parser()
     cli.add_argument("--backend", choices=("gloo", "nccl"), default="gloo")
     cli.add_argument("--world-size", type=int, default=2)
-    cli.add_argument("--variant", choices=("naive", "flat", "overlap"), default="naive")
+    cli.add_argument("--variant", choices=("naive", "flat", "overlap", "fsdp"), default="naive")
     cli.add_argument("--shard-optimizer", action="store_true")
     args = cli.parse_args()
+    if args.variant == "fsdp" and args.shard_optimizer:
+        cli.error("FSDP already shards locally updated parameters")
+    if args.bf16 and args.variant != "fsdp":
+        cli.error("distributed --bf16 selects the FSDP compute and communication dtype")
     if min(args.steps, args.world_size, args.batch_size, args.context, args.vocab_size) < 1 or args.warmup < 0:
         cli.error("positive steps and shapes, and nonnegative warmup, are required")
     with TemporaryDirectory() as folder:
