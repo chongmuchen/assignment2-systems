@@ -41,7 +41,8 @@ def make_training_step(model, optimizer, inputs, targets, device, args):
         optimizer.zero_grad(set_to_none=True)
         synchronize(device)
         started = previous = perf_counter()
-        with torch.set_grad_enabled(args.mode != "forward"):
+        autocast = torch.autocast(device.type, dtype=torch.bfloat16) if args.bf16 else nullcontext()
+        with torch.set_grad_enabled(args.mode != "forward"), autocast:
             logits = model(inputs)
         synchronize(device)
         current = perf_counter()
@@ -84,6 +85,7 @@ def run(args, *, instrumentation=None):
         "model": model.config,
         "batch_size": args.batch_size,
         "mode": args.mode,
+        "precision": "bf16 autocast" if args.bf16 else "fp32",
         "warmup": args.warmup,
         "steps": args.steps,
         "milliseconds": {
@@ -104,6 +106,7 @@ def parser():
     cli.add_argument("--vocab-size", type=int, default=10000)
     cli.add_argument("--warmup", type=int, default=5)
     cli.add_argument("--steps", type=int, default=10)
+    cli.add_argument("--bf16", action="store_true", help="run the forward pass under BF16 autocast")
     cli.add_argument("--seed", type=int, default=42)
     for name in ("d-model", "d-ff", "num-layers", "num-heads"):
         cli.add_argument(f"--{name}", type=int)
