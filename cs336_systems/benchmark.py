@@ -1,0 +1,116 @@
+"""Time the bundled Transformer on generated tokens."""
+
+import argparse
+import json
+import statistics
+from time import perf_counter
+
+import torch
+from cs336_basics.model import BasicsTransformerLM
+from cs336_basics.nn_utils import cross_entropy
+from cs336_basics.optimizer import AdamW
+
+MODEL_SIZES = {
+    "debug": (64, 192, 2, 4),
+    "small": (768, 3072, 12, 12),
+    "medium": (1024, 4096, 24, 16),
+    "large": (1280, 5120, 36, 20),
+    "xl": (2560, 10240, 32, 32),
+    "10b": (4608, 12288, 50, 36),
+}
+
+
+def synchronize(device):
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    elif device.type == "mps":
+        torch.mps.synchronize()
+
+
+def make_model(args, device):
+    defaults = dict(zip(("d_model", "d_ff", "num_layers", "num_heads"), MODEL_SIZES[args.size], strict=True))
+    config = {key: getattr(args, key) if getattr(args, key) is not None else value for key, value in defaults.items()}
+    with torch.device(device):
+        return BasicsTransformerLM(vocab_size=args.vocab_size, context_length=args.context, **config)
+
+
+def make_training_step(model, optimizer, inputs, targets, device, args):
+    def step():
+        recorded = {}
+        optimizer.zero_grad(set_to_none=True)
+        synchronize(device)
+        started = previous = perf_counter()
+        with torch.set_grad_enabled(args.mode != "forward"):
+            logits = model(inputs)
+        synchronize(device)
+        current = perf_counter()
+        recorded["forward"] = current - previous
+        previous = current
+
+        if args.mode != "forward":
+            loss = cross_entropy(logits.float(), targets)
+            loss.backward()
+            synchronize(device)
+            current = perf_counter()
+            recorded["loss_backward"] = current - previous
+            previous = current
+        if args.mode == "train":
+            optimizer.step()
+            synchronize(device)
+            current = perf_counter()
+            recorded["optimizer"] = current - previous
+        recorded["step"] = current - started
+        return recorded
+
+    return step
+
+
+def run(args):
+    if args.warmup < 0 or min(args.steps, args.batch_size, args.context, args.vocab_size) < 1:
+        raise ValueError("steps, shape, and vocabulary must be positive; warmup must be nonnegative")
+    device = torch.device(args.device)
+    torch.manual_seed(args.seed)
+    model = make_model(args, device)
+    optimizer = AdamW(model.parameters(), lr=1e-4)
+    inputs, targets = torch.randint(args.vocab_size, (2, args.batch_size, args.context), device=device)
+    step = make_training_step(model, optimizer, inputs, targets, device, args)
+    for _ in range(args.warmup):
+        step()
+    rows = [step() for _ in range(args.steps)]
+    return {
+        "device": str(device),
+        "model": model.config,
+        "batch_size": args.batch_size,
+        "mode": args.mode,
+        "warmup": args.warmup,
+        "steps": args.steps,
+        "milliseconds": {
+            key: {"mean": 1000 * statistics.mean(values), "stdev": 1000 * statistics.pstdev(values)}
+            for key in rows[0]
+            if (values := [row[key] for row in rows])
+        },
+    }
+
+
+def parser():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--device", default="cpu")
+    cli.add_argument("--size", choices=MODEL_SIZES, default="debug")
+    cli.add_argument("--mode", choices=("forward", "forward-backward", "train"), default="train")
+    cli.add_argument("--batch-size", type=int, default=4)
+    cli.add_argument("--context", type=int, default=512)
+    cli.add_argument("--vocab-size", type=int, default=10000)
+    cli.add_argument("--warmup", type=int, default=5)
+    cli.add_argument("--steps", type=int, default=10)
+    cli.add_argument("--seed", type=int, default=42)
+    for name in ("d-model", "d-ff", "num-layers", "num-heads"):
+        cli.add_argument(f"--{name}", type=int)
+    return cli
+
+
+def main():
+    print(json.dumps(run(parser().parse_args()), indent=2))
+
+
+if __name__ == "__main__":
+    main()
