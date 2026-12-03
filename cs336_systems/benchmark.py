@@ -35,13 +35,13 @@ def make_model(args, device):
         return BasicsTransformerLM(vocab_size=args.vocab_size, context_length=args.context, **config)
 
 
-def make_training_step(model, optimizer, inputs, targets, device, args):
+def make_training_step(model, optimizer, inputs, targets, device, args, *, region=nullcontext):
     def step():
         recorded = {}
         optimizer.zero_grad(set_to_none=True)
         synchronize(device)
         started = previous = perf_counter()
-        with torch.set_grad_enabled(args.mode != "forward"):
+        with region("forward"), torch.set_grad_enabled(args.mode != "forward"):
             logits = model(inputs)
         synchronize(device)
         current = perf_counter()
@@ -49,14 +49,16 @@ def make_training_step(model, optimizer, inputs, targets, device, args):
         previous = current
 
         if args.mode != "forward":
-            loss = cross_entropy(logits.float(), targets)
-            loss.backward()
+            with region("loss_backward"):
+                loss = cross_entropy(logits.float(), targets)
+                loss.backward()
             synchronize(device)
             current = perf_counter()
             recorded["loss_backward"] = current - previous
             previous = current
         if args.mode == "train":
-            optimizer.step()
+            with region("optimizer"):
+                optimizer.step()
             synchronize(device)
             current = perf_counter()
             recorded["optimizer"] = current - previous
@@ -66,7 +68,7 @@ def make_training_step(model, optimizer, inputs, targets, device, args):
     return step
 
 
-def run(args, *, instrumentation=None):
+def run(args, *, instrumentation=None, region=nullcontext):
     if args.warmup < 0 or min(args.steps, args.batch_size, args.context, args.vocab_size) < 1:
         raise ValueError("steps, shape, and vocabulary must be positive; warmup must be nonnegative")
     device = torch.device(args.device)
@@ -74,11 +76,12 @@ def run(args, *, instrumentation=None):
     model = make_model(args, device)
     optimizer = AdamW(model.parameters(), lr=1e-4)
     inputs, targets = torch.randint(args.vocab_size, (2, args.batch_size, args.context), device=device)
-    step = make_training_step(model, optimizer, inputs, targets, device, args)
+    step = make_training_step(model, optimizer, inputs, targets, device, args, region=region)
     with instrumentation(model) if instrumentation else nullcontext():
         for _ in range(args.warmup):
             step()
-        rows = [step() for _ in range(args.steps)]
+        with region("measured"):
+            rows = [step() for _ in range(args.steps)]
     return {
         "device": str(device),
         "model": model.config,

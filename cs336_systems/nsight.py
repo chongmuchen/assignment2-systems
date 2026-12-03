@@ -33,7 +33,7 @@ def main():
     if torch.device(args.device).type != "cuda":
         raise SystemExit("Nsight tracing requires --device cuda and an NVIDIA GPU")
     with torch.autograd.profiler.emit_nvtx():
-        print(json.dumps(run(args, instrumentation=annotate), indent=2))
+        print(json.dumps(run(args, instrumentation=annotate, region=torch.cuda.nvtx.range), indent=2))
 
 
 if __name__ == "__main__":
