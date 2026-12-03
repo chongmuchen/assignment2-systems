@@ -4,6 +4,7 @@ import argparse
 import json
 import statistics
 from contextlib import nullcontext
+from pathlib import Path
 from time import perf_counter
 
 import torch
@@ -79,8 +80,25 @@ def run(args, *, instrumentation=None):
     with instrumentation(model) if instrumentation else nullcontext():
         for _ in range(args.warmup):
             step()
-        rows = [step() for _ in range(args.steps)]
+        memory_profile = args.memory_snapshot
+        if memory_profile and device.type != "cuda":
+            raise ValueError("the CUDA allocation snapshot requires --device cuda")
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+        if memory_profile:
+            torch.cuda.memory._record_memory_history(max_entries=1_000_000)
+        try:
+            rows = [step() for _ in range(args.steps)]
+        finally:
+            if memory_profile:
+                try:
+                    memory_profile.parent.mkdir(parents=True, exist_ok=True)
+                    torch.cuda.memory._dump_snapshot(str(memory_profile))
+                finally:
+                    torch.cuda.memory._record_memory_history(enabled=None)
     return {
+        "cuda_peak_allocated_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
+        "mps_final_allocated_bytes": torch.mps.current_allocated_memory() if device.type == "mps" else None,
         "device": str(device),
         "model": model.config,
         "batch_size": args.batch_size,
@@ -106,6 +124,7 @@ def parser():
     cli.add_argument("--vocab-size", type=int, default=10000)
     cli.add_argument("--warmup", type=int, default=5)
     cli.add_argument("--steps", type=int, default=10)
+    cli.add_argument("--memory-snapshot", type=Path, help="CUDA allocation history for memory_viz")
     cli.add_argument("--bf16", action="store_true", help="run the forward pass under BF16 autocast")
     cli.add_argument("--seed", type=int, default=42)
     for name in ("d-model", "d-ff", "num-layers", "num-heads"):
