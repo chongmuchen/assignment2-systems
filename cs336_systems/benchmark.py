@@ -57,7 +57,7 @@ def make_model(args, device):
     return model
 
 
-def make_training_step(model, optimizer, inputs, targets, device, args):
+def make_training_step(model, optimizer, inputs, targets, device, args, *, region=nullcontext):
     parameter_storages = set()
     if args.saved_activations:
         parameter_storages = {tensor.untyped_storage().data_ptr() for tensor in (*model.parameters(), *model.buffers())}
@@ -78,7 +78,7 @@ def make_training_step(model, optimizer, inputs, targets, device, args):
             return tensor
 
         saved = torch.autograd.graph.saved_tensors_hooks(record_saved, lambda tensor: tensor) if args.saved_activations else nullcontext()
-        with torch.set_grad_enabled(args.mode != "forward"), autocast, saved:
+        with region("forward"), torch.set_grad_enabled(args.mode != "forward"), autocast, saved:
             logits = model(inputs)
         recorded["retained_before_backward_bytes"] = sum(storages.values()) if args.saved_activations else None
         synchronize(device)
@@ -87,14 +87,16 @@ def make_training_step(model, optimizer, inputs, targets, device, args):
         previous = current
 
         if args.mode != "forward":
-            loss = cross_entropy(logits.float(), targets)
-            loss.backward()
+            with region("loss_backward"):
+                loss = cross_entropy(logits.float(), targets)
+                loss.backward()
             synchronize(device)
             current = perf_counter()
             recorded["loss_backward"] = current - previous
             previous = current
         if args.mode == "train":
-            optimizer.step()
+            with region("optimizer"):
+                optimizer.step()
             synchronize(device)
             current = perf_counter()
             recorded["optimizer"] = current - previous
@@ -104,7 +106,7 @@ def make_training_step(model, optimizer, inputs, targets, device, args):
     return step
 
 
-def run(args, *, instrumentation=None):
+def run(args, *, instrumentation=None, region=nullcontext):
     if args.warmup < 0 or min(args.steps, args.batch_size, args.context, args.vocab_size) < 1:
         raise ValueError("steps, shape, and vocabulary must be positive; warmup must be nonnegative")
     if sum(bool(value) for value in (args.checkpoint_chunk, args.recursive_checkpoint, args.checkpoint_sublayers)) > 1:
@@ -116,7 +118,7 @@ def run(args, *, instrumentation=None):
         model = torch.compile(model, backend=args.compile_backend)
     optimizer = AdamW(model.parameters(), lr=1e-4)
     inputs, targets = torch.randint(args.vocab_size, (2, args.batch_size, args.context), device=device)
-    step = make_training_step(model, optimizer, inputs, targets, device, args)
+    step = make_training_step(model, optimizer, inputs, targets, device, args, region=region)
     with instrumentation(model) if instrumentation else nullcontext():
         for _ in range(args.warmup):
             step()
@@ -128,7 +130,8 @@ def run(args, *, instrumentation=None):
         if memory_profile:
             torch.cuda.memory._record_memory_history(max_entries=1_000_000)
         try:
-            rows = [step() for _ in range(args.steps)]
+            with region("measured"):
+                rows = [step() for _ in range(args.steps)]
         finally:
             if memory_profile:
                 try:
