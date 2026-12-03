@@ -12,7 +12,7 @@ from cs336_basics.model import BasicsTransformerLM
 from cs336_basics.nn_utils import cross_entropy
 from cs336_basics.optimizer import AdamW
 
-from .checkpointing import checkpoint_layers
+from .checkpointing import checkpoint_layers, checkpoint_sublayers
 
 MODEL_SIZES = {
     "debug": (64, 192, 2, 4),
@@ -34,7 +34,9 @@ def synchronize(device):
 class CheckpointTransformer(BasicsTransformerLM):
     def forward(self, token_ids):
         hidden = self.token_embeddings(token_ids)
-        if torch.is_grad_enabled():
+        if torch.is_grad_enabled() and self.checkpoint_sublayers:
+            hidden = checkpoint_sublayers(self.layers, hidden)
+        elif torch.is_grad_enabled():
             hidden = checkpoint_layers(self.layers, hidden, chunk=self.checkpoint_chunk, recursive=self.recursive_checkpoint)
         else:
             for layer in self.layers:
@@ -46,23 +48,39 @@ def make_model(args, device):
     defaults = dict(zip(("d_model", "d_ff", "num_layers", "num_heads"), MODEL_SIZES[args.size], strict=True))
     config = {key: getattr(args, key) if getattr(args, key) is not None else value for key, value in defaults.items()}
     with torch.device(device):
-        model_type = CheckpointTransformer if args.checkpoint_chunk or args.recursive_checkpoint else BasicsTransformerLM
+        model_type = CheckpointTransformer if args.checkpoint_chunk or args.recursive_checkpoint or args.checkpoint_sublayers else BasicsTransformerLM
         model = model_type(vocab_size=args.vocab_size, context_length=args.context, **config)
     if isinstance(model, CheckpointTransformer):
         model.checkpoint_chunk = args.checkpoint_chunk
+        model.checkpoint_sublayers = args.checkpoint_sublayers
         model.recursive_checkpoint = args.recursive_checkpoint
     return model
 
 
 def make_training_step(model, optimizer, inputs, targets, device, args):
+    parameter_storages = set()
+    if args.saved_activations:
+        parameter_storages = {tensor.untyped_storage().data_ptr() for tensor in (*model.parameters(), *model.buffers())}
+
     def step():
         recorded = {}
         optimizer.zero_grad(set_to_none=True)
         synchronize(device)
         started = previous = perf_counter()
         autocast = torch.autocast(device.type, dtype=torch.bfloat16) if args.bf16 else nullcontext()
-        with torch.set_grad_enabled(args.mode != "forward"), autocast:
+        storages = {}
+
+        def record_saved(tensor):
+            storage = tensor.untyped_storage()
+            key = storage.data_ptr()
+            if key not in parameter_storages:
+                storages[key] = storage.nbytes()
+            return tensor
+
+        saved = torch.autograd.graph.saved_tensors_hooks(record_saved, lambda tensor: tensor) if args.saved_activations else nullcontext()
+        with torch.set_grad_enabled(args.mode != "forward"), autocast, saved:
             logits = model(inputs)
+        recorded["retained_before_backward_bytes"] = sum(storages.values()) if args.saved_activations else None
         synchronize(device)
         current = perf_counter()
         recorded["forward"] = current - previous
@@ -89,6 +107,8 @@ def make_training_step(model, optimizer, inputs, targets, device, args):
 def run(args, *, instrumentation=None):
     if args.warmup < 0 or min(args.steps, args.batch_size, args.context, args.vocab_size) < 1:
         raise ValueError("steps, shape, and vocabulary must be positive; warmup must be nonnegative")
+    if sum(bool(value) for value in (args.checkpoint_chunk, args.recursive_checkpoint, args.checkpoint_sublayers)) > 1:
+        raise ValueError("choose a single checkpointing strategy")
     device = torch.device(args.device)
     torch.manual_seed(args.seed)
     model = make_model(args, device)
@@ -125,13 +145,15 @@ def run(args, *, instrumentation=None):
         "mode": args.mode,
         "checkpoint_chunk": args.checkpoint_chunk,
         "recursive_checkpoint": args.recursive_checkpoint,
+        "checkpoint_sublayers": args.checkpoint_sublayers,
+        "retained_before_backward_bytes": rows[-1]["retained_before_backward_bytes"],
         "precision": "bf16 autocast" if args.bf16 else "fp32",
         "warmup": args.warmup,
         "steps": args.steps,
         "milliseconds": {
             key: {"mean": 1000 * statistics.mean(values), "stdev": 1000 * statistics.pstdev(values)}
             for key in rows[0]
-            if (values := [row[key] for row in rows])
+            if key != "retained_before_backward_bytes" and (values := [row[key] for row in rows])
         },
     }
 
@@ -149,6 +171,8 @@ def parser():
     cli.add_argument("--compile-backend", help="torch.compile backend, for example inductor")
     cli.add_argument("--checkpoint-chunk", type=int, default=0)
     cli.add_argument("--recursive-checkpoint", action="store_true")
+    cli.add_argument("--checkpoint-sublayers", action="store_true")
+    cli.add_argument("--saved-activations", action="store_true", help="count unique non-parameter storage retained by the forward pass")
     cli.add_argument("--memory-snapshot", type=Path, help="CUDA allocation history for memory_viz")
     cli.add_argument("--bf16", action="store_true", help="run the forward pass under BF16 autocast")
     cli.add_argument("--seed", type=int, default=42)

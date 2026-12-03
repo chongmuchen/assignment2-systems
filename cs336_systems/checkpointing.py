@@ -27,3 +27,17 @@ def checkpoint_layers(layers, hidden, *, chunk=0, recursive=False):
         end = min(start + chunk, len(layers))
         hidden = checkpoint(lambda x, start=start, end=end: apply_range(x, start, end), hidden, use_reentrant=False)
     return hidden
+
+
+def checkpoint_sublayers(layers, hidden):
+    """Checkpoint each attention and feed-forward residual sublayer independently."""
+    for layer in layers:
+        def attention(x, layer=layer):
+            return x + layer.attn(layer.ln1(x))
+
+        def feed_forward(x, layer=layer):
+            return x + layer.ffn(layer.ln2(x))
+
+        hidden = checkpoint(attention, hidden, use_reentrant=False)
+        hidden = checkpoint(feed_forward, hidden, use_reentrant=False)
+    return hidden
